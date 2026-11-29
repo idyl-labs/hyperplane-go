@@ -70,6 +70,20 @@ func TestHeaderAndRepliesMatchGoldens(t *testing.T) {
 	if decoded, err := DecodeHeader(golden["header"]); err != nil || decoded != header {
 		t.Fatalf("header golden decodes to %+v, %v", decoded, err)
 	}
+	console := Header{Host: testHost, Sequence: 12, Epoch: 3, Target: TargetConsole}
+	encoded, err = console.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encoded, golden["header-v2-console"]) {
+		t.Fatalf("console header encodes to %x, want %x", encoded, golden["header-v2-console"])
+	}
+	if decoded, err := DecodeHeader(golden["header-v2-console"]); err != nil || decoded != console {
+		t.Fatalf("header-v2-console golden decodes to %+v, %v", decoded, err)
+	}
+	if decoded, err := DecodeHeader(golden["header-v2-endpoint"]); err != nil || decoded != header {
+		t.Fatalf("header-v2-endpoint golden decodes to %+v, %v, want %+v", decoded, err, header)
+	}
 	for code, name := range map[Code]string{
 		CodeLinked: "reply-linked", CodeMalformed: "reply-malformed", CodeNotHere: "reply-not-here",
 		CodeStaleEpoch: "reply-stale-epoch", CodeEndpointUnavailable: "reply-endpoint-unavailable",
@@ -93,26 +107,105 @@ func TestHeaderAndRepliesMatchGoldens(t *testing.T) {
 	}
 }
 
-// TestDecodeHeaderRefusesAnyOtherForm: another length, another version, a
-// nil host and out-of-range values are refused, never read past.
+// TestDecodeHeaderRefusesAnyOtherForm: in either version, another length,
+// another version or target, a nil host and out-of-range values are
+// refused, never read past.
 func TestDecodeHeaderRefusesAnyOtherForm(t *testing.T) {
-	good, err := Header{Host: testHost, Sequence: 12, Epoch: 3}.Encode()
+	for _, target := range []Target{TargetEndpoint, TargetConsole} {
+		good, err := Header{Host: testHost, Sequence: 12, Epoch: 3, Target: target}.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutate := func(f func([]byte) []byte) []byte { return f(append([]byte(nil), good...)) }
+		cases := map[string][]byte{
+			"empty":         {},
+			"short":         good[:len(good)-1],
+			"long":          append(append([]byte(nil), good...), 0),
+			"version 0":     mutate(func(b []byte) []byte { b[0] = 0; return b }),
+			"version 3":     mutate(func(b []byte) []byte { b[0] = 3; return b }),
+			"nil host":      mutate(func(b []byte) []byte { copy(b[1:17], make([]byte, 16)); return b }),
+			"sequence zero": mutate(func(b []byte) []byte { copy(b[17:25], make([]byte, 8)); return b }),
+			"sequence 2^53": mutate(func(b []byte) []byte { copy(b[17:25], []byte{0, 0x20, 0, 0, 0, 0, 0, 0}); return b }),
+			"epoch zero":    mutate(func(b []byte) []byte { copy(b[25:33], make([]byte, 8)); return b }),
+			"epoch 2^63":    mutate(func(b []byte) []byte { copy(b[25:33], []byte{0x80, 0, 0, 0, 0, 0, 0, 0}); return b }),
+		}
+		if target == TargetEndpoint {
+			cases["version 2 without a target"] = mutate(func(b []byte) []byte { b[0] = HeaderVersionV2; return b })
+		} else {
+			cases["version 1 with a target"] = mutate(func(b []byte) []byte { b[0] = HeaderVersion; return b })
+			cases["target 2"] = mutate(func(b []byte) []byte { b[HeaderBytes] = 2; return b })
+			cases["target 255"] = mutate(func(b []byte) []byte { b[HeaderBytes] = 0xff; return b })
+		}
+		for name, raw := range cases {
+			if _, err := DecodeHeader(raw); !errors.Is(err, ErrMalformed) {
+				t.Fatalf("target %d, %s: error = %v, want ErrMalformed", target, name, err)
+			}
+		}
+	}
+}
+
+// TestMalformedGoldensAreRefused: every golden named malformed-* is refused
+// by the header decoder, so every implementation refuses the same bytes.
+func TestMalformedGoldensAreRefused(t *testing.T) {
+	refused := 0
+	for name, raw := range goldens(t) {
+		if !strings.HasPrefix(name, "malformed-") {
+			continue
+		}
+		if header, err := DecodeHeader(raw); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("%s decodes to %+v, %v, want ErrMalformed", name, header, err)
+		}
+		refused++
+	}
+	if refused == 0 {
+		t.Fatal("no malformed goldens")
+	}
+}
+
+// TestEncodeWritesVersion1ForTheEndpointOnly: a header for the session
+// endpoint is the version 1 bytes, a header for the console is those bytes
+// with the version byte 2 and the target byte appended, and a target
+// outside the two is refused.
+func TestEncodeWritesVersion1ForTheEndpointOnly(t *testing.T) {
+	endpoint, err := Header{Host: testHost, Sequence: 12, Epoch: 3}.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutate := func(f func([]byte) []byte) []byte { return f(append([]byte(nil), good...)) }
-	for name, raw := range map[string][]byte{
-		"short":         good[:HeaderBytes-1],
-		"long":          append(append([]byte(nil), good...), 0),
-		"version 2":     mutate(func(b []byte) []byte { b[0] = 2; return b }),
-		"nil host":      mutate(func(b []byte) []byte { copy(b[1:17], make([]byte, 16)); return b }),
-		"sequence zero": mutate(func(b []byte) []byte { copy(b[17:25], make([]byte, 8)); return b }),
-		"sequence 2^53": mutate(func(b []byte) []byte { copy(b[17:25], []byte{0, 0x20, 0, 0, 0, 0, 0, 0}); return b }),
-		"epoch zero":    mutate(func(b []byte) []byte { copy(b[25:33], make([]byte, 8)); return b }),
-		"epoch 2^63":    mutate(func(b []byte) []byte { copy(b[25:33], []byte{0x80, 0, 0, 0, 0, 0, 0, 0}); return b }),
-	} {
-		if _, err := DecodeHeader(raw); !errors.Is(err, ErrMalformed) {
-			t.Fatalf("%s: error = %v, want ErrMalformed", name, err)
+	if len(endpoint) != HeaderBytes || endpoint[0] != HeaderVersion {
+		t.Fatalf("endpoint header = %x, want version 1 of %d bytes", endpoint, HeaderBytes)
+	}
+	console, err := Header{Host: testHost, Sequence: 12, Epoch: 3, Target: TargetConsole}.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append([]byte{HeaderVersionV2}, endpoint[1:]...)
+	want = append(want, byte(TargetConsole))
+	if !bytes.Equal(console, want) {
+		t.Fatalf("console header = %x, want %x", console, want)
+	}
+	if _, err := (Header{Host: testHost, Sequence: 12, Epoch: 3, Target: 2}).Encode(); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("target 2 encodes: %v, want ErrMalformed", err)
+	}
+}
+
+// TestHeaderLengthNamesEachVersion: a reader learns a header's length from
+// its first byte, and only for a version this package knows.
+func TestHeaderLengthNamesEachVersion(t *testing.T) {
+	for version := range 256 {
+		n, ok := HeaderLength(byte(version))
+		switch version {
+		case HeaderVersion:
+			if !ok || n != HeaderBytes {
+				t.Fatalf("HeaderLength(1) = %d, %t", n, ok)
+			}
+		case HeaderVersionV2:
+			if !ok || n != HeaderBytesV2 {
+				t.Fatalf("HeaderLength(2) = %d, %t", n, ok)
+			}
+		default:
+			if ok || n != 0 {
+				t.Fatalf("HeaderLength(%d) = %d, %t, want 0, false", version, n, ok)
+			}
 		}
 	}
 }

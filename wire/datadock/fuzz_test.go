@@ -20,15 +20,18 @@ import (
 	"testing"
 )
 
-// FuzzDecodeHeader checks the header decoder on arbitrary bytes. It must
-// never panic, every refusal wraps ErrMalformed, and a header it accepts
-// re-encodes to exactly the bytes it was decoded from.
+// FuzzDecodeHeader checks the header decoder on arbitrary bytes of either
+// version. It must never panic, every refusal wraps ErrMalformed, and a
+// header it accepts re-encodes to bytes that decode to the same header.
+// Those are the bytes it was decoded from, except that a version 2 header
+// for the session endpoint re-encodes as version 1.
 func FuzzDecodeHeader(f *testing.F) {
 	for _, raw := range goldens(f) {
 		f.Add(raw)
 	}
 	f.Add([]byte{})
 	f.Add(make([]byte, HeaderBytes))
+	f.Add(make([]byte, HeaderBytesV2))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		header, err := DecodeHeader(raw)
 		if err != nil {
@@ -41,8 +44,16 @@ func FuzzDecodeHeader(f *testing.F) {
 		if err != nil {
 			t.Fatalf("accepted header %+v does not encode: %v", header, err)
 		}
-		if !bytes.Equal(encoded, raw) {
-			t.Fatalf("accepted %x re-encodes to %x", raw, encoded)
+		again, err := DecodeHeader(encoded)
+		if err != nil || again != header {
+			t.Fatalf("accepted %x re-encodes to %x, which decodes to %+v, %v", raw, encoded, again, err)
+		}
+		want := raw
+		if raw[0] == HeaderVersionV2 && header.Target == TargetEndpoint {
+			want = append([]byte{HeaderVersion}, raw[1:HeaderBytes]...)
+		}
+		if !bytes.Equal(encoded, want) {
+			t.Fatalf("accepted %x re-encodes to %x, want %x", raw, encoded, want)
 		}
 	})
 }

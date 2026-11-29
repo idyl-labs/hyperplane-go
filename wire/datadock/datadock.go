@@ -20,17 +20,34 @@
 // A client opens one STREAM lane to a Node's data dock (delivery/2
 // OpenDataDockLane) and one lane stream, of stream class e2e-mtls, per
 // connection to a Computer that Node runs. The stream's attribution header
-// carries Header: which Micropod the connection is for, and the Activation
-// epoch the client expects to find there. The data dock answers with one
-// Reply, then relays the stream's bytes to and from that Micropod's
-// endpoint. The client sends its TLS ClientHello right after the header,
-// without waiting for the reply, so the reply costs no round trip; it reads
-// the reply before the endpoint's first byte.
+// carries Header: which Micropod the connection is for, which of the
+// Micropod's two stream endpoints it is for, and the Activation epoch the
+// client expects to find there. The data dock answers with one Reply, then
+// relays the stream's bytes to and from that endpoint. The client sends its
+// TLS ClientHello right after the header, without waiting for the reply, so
+// the reply costs no round trip; it reads the reply before the endpoint's
+// first byte.
+//
+// A Micropod has two stream endpoints, and a header's Target names one:
+// TargetEndpoint, the Micropod's session endpoint, or TargetConsole, its
+// console. The header has two versions, told apart by their first byte:
+//
+//   - Version 1, HeaderBytes long, names the Micropod and its epoch. It
+//     carries no target and always means the session endpoint.
+//   - Version 2, HeaderBytesV2 long, is version 1's layout with the version
+//     byte 2, followed by one target byte: 0 for the session endpoint, 1 for
+//     the console. Any other target byte is malformed.
+//
+// An encoder writes version 1 for the session endpoint and version 2 only
+// for the console, so a header for the session endpoint has the same bytes
+// in every release of this contract. A decoder accepts both versions, and
+// version 2 with either target. A reader of the stream learns the header's
+// length from its first byte through HeaderLength.
 //
 // The data dock relays bytes it cannot read: the client's TLS runs end to
-// end with the endpoint inside the Micropod. Nothing in this package is
-// identity or authority. The header names a target; the endpoint's TLS and
-// the session's grant decide what the client may do there.
+// end with the endpoint it names. Nothing in this package is identity or
+// authority. The header names a target; the endpoint's TLS and the
+// session's grant decide what the client may do there.
 package datadock
 
 import (
@@ -43,11 +60,32 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 )
 
-// HeaderVersion is the version byte of the header this package encodes.
+// HeaderVersion is the version byte of a version 1 header, the version an
+// encoder writes for the session endpoint.
 const HeaderVersion = 1
 
-// HeaderBytes is the exact length of an encoded Header.
+// HeaderBytes is the exact length of a version 1 header.
 const HeaderBytes = 1 + 16 + 8 + 8
+
+// HeaderVersionV2 is the version byte of a version 2 header, the version an
+// encoder writes for the console.
+const HeaderVersionV2 = 2
+
+// HeaderBytesV2 is the exact length of a version 2 header: a version 1
+// header's fields, then the target byte.
+const HeaderBytesV2 = HeaderBytes + 1
+
+// HeaderLength returns the exact length of a header whose first byte is
+// version, and whether version is one this package knows.
+func HeaderLength(version byte) (int, bool) {
+	switch version {
+	case HeaderVersion:
+		return HeaderBytes, true
+	case HeaderVersionV2:
+		return HeaderBytesV2, true
+	}
+	return 0, false
+}
 
 // MaxSequence and MaxEpoch bound a Header's Micropod sequence and
 // Activation epoch.
@@ -80,14 +118,29 @@ func Principal(zoneTrustDomain, node string) (string, error) {
 	return id.String(), nil
 }
 
+// Target names which of a Micropod's two stream endpoints a lane stream is
+// for. Its zero value is the session endpoint.
+type Target uint8
+
+// Targets, with the value of a version 2 header's target byte.
+const (
+	// TargetEndpoint is the Micropod's session endpoint.
+	TargetEndpoint Target = 0
+	// TargetConsole is the Micropod's console.
+	TargetConsole Target = 1
+)
+
 // Header names the Micropod a lane stream is for: its host Pod and its
-// sequence within the host, and the Activation epoch the client expects to
-// find running there.
+// sequence within the host, the Activation epoch the client expects to find
+// running there, and which of its endpoints the stream is for.
 type Header struct {
 	// Host is the host Pod's ID, a UUID in its 16 bytes.
 	Host     [16]byte
 	Sequence uint64
 	Epoch    uint64
+	// Target is the endpoint the stream is for. The zero value,
+	// TargetEndpoint, encodes as version 1.
+	Target Target
 }
 
 // Validate checks a Header's ranges.
@@ -99,37 +152,57 @@ func (h Header) Validate() error {
 		return fmt.Errorf("%w: sequence %d is outside 1 to %d", ErrMalformed, h.Sequence, uint64(MaxSequence))
 	case h.Epoch < 1 || h.Epoch > MaxEpoch:
 		return fmt.Errorf("%w: epoch %d is outside 1 to %d", ErrMalformed, h.Epoch, uint64(MaxEpoch))
+	case h.Target != TargetEndpoint && h.Target != TargetConsole:
+		return fmt.Errorf("%w: target %d", ErrMalformed, h.Target)
 	}
 	return nil
 }
 
-// Encode returns the header's HeaderBytes: the version, the host's 16 bytes,
-// then the sequence and the epoch as big-endian 64-bit integers.
+// Encode returns the header's bytes: the version, the host's 16 bytes, then
+// the sequence and the epoch as big-endian 64-bit integers. A header for
+// TargetEndpoint is version 1, HeaderBytes long. A header for TargetConsole
+// is version 2, HeaderBytesV2 long, with the target byte last.
 func (h Header) Encode() ([]byte, error) {
 	if err := h.Validate(); err != nil {
 		return nil, err
 	}
-	out := make([]byte, HeaderBytes)
-	out[0] = HeaderVersion
+	var out []byte
+	if h.Target == TargetEndpoint {
+		out = make([]byte, HeaderBytes)
+		out[0] = HeaderVersion
+	} else {
+		out = make([]byte, HeaderBytesV2)
+		out[0] = HeaderVersionV2
+		out[HeaderBytes] = byte(h.Target)
+	}
 	copy(out[1:17], h.Host[:])
 	binary.BigEndian.PutUint64(out[17:25], h.Sequence)
 	binary.BigEndian.PutUint64(out[25:33], h.Epoch)
 	return out, nil
 }
 
-// DecodeHeader decodes exactly HeaderBytes. Any other length, another
-// version, and any value out of range are refused.
+// DecodeHeader decodes exactly one header: HeaderBytes of version 1, which
+// is for TargetEndpoint, or HeaderBytesV2 of version 2 with either target.
+// Any other length for its version, any other version or target, and any
+// value out of range are refused.
 func DecodeHeader(raw []byte) (Header, error) {
-	if len(raw) != HeaderBytes {
-		return Header{}, fmt.Errorf("%w: header is %d bytes, want %d", ErrMalformed, len(raw), HeaderBytes)
+	if len(raw) == 0 {
+		return Header{}, fmt.Errorf("%w: header is empty", ErrMalformed)
 	}
-	if raw[0] != HeaderVersion {
+	want, ok := HeaderLength(raw[0])
+	if !ok {
 		return Header{}, fmt.Errorf("%w: header version %d", ErrMalformed, raw[0])
+	}
+	if len(raw) != want {
+		return Header{}, fmt.Errorf("%w: version %d header is %d bytes, want %d", ErrMalformed, raw[0], len(raw), want)
 	}
 	var h Header
 	copy(h.Host[:], raw[1:17])
 	h.Sequence = binary.BigEndian.Uint64(raw[17:25])
 	h.Epoch = binary.BigEndian.Uint64(raw[25:33])
+	if raw[0] == HeaderVersionV2 {
+		h.Target = Target(raw[HeaderBytes])
+	}
 	if err := h.Validate(); err != nil {
 		return Header{}, err
 	}
